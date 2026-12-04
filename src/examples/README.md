@@ -53,7 +53,7 @@ This VFS is a synchronous OPFS VFS (like AccessHandlePoolVFS) that allows multip
 
 OPFSCoopSyncVFS uses an access handle pool for files other than the main database and its journal file. For the shared files, it closes them lazily (like OPFSAdaptiveVFS) to support multiple connections while retaining performance with a single connection.
 
-To keep all the methods synchronous, when asynchronous operations are necessary (e.g. for locking) a method returns an error. The library wrapper API internally handles the error, waits for the asynchronous operation to complete, and then repeats the operation. This is not very efficient, but is only necessary when opening a database or under active multiple connection contention. Note that this "retry hack" exposes possible race condition failures (even with a synchronous build) if multiple database connections are opened and used concurrently in the same wa-sqlite instance. 
+To keep all the methods synchronous, when asynchronous operations are necessary (e.g. for locking) a method returns an error. The library wrapper API internally handles the error, waits for the asynchronous operation to complete, and then repeats the operation. This is not very efficient, but is only necessary when opening a database or under active multiple connection contention. Connections in the same wa-sqlite instance share the access handle. A lock held by one of those connections returns `SQLITE_BUSY` to the others, and a lock held by another worker is waited on for a bounded time before `SQLITE_BUSY` is returned, so `busy_timeout` still applies. Retry a statement that fails with `SQLITE_BUSY`. 
 
 Transactions that access more than one main (non-temporary) database are not supported.
 

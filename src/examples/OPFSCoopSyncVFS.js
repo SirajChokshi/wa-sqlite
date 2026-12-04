@@ -4,6 +4,7 @@ import * as VFS from '../VFS.js';
 
 const DEFAULT_TEMPORARY_FILES = 10;
 const LOCK_NOTIFY_INTERVAL = 1000;
+const LOCK_WAIT_MS = 3000;
 
 // A connection terminated mid-call releases its Web Lock at once and its
 // access handles only later: from a few ms to about a second, depending on
@@ -28,6 +29,8 @@ class File {
   /** @type {FileSystemSyncAccessHandle} */ accessHandle;
 
   /** @type {PersistentFile?} */ persistentFile;
+  /** @type {number} */ lock = VFS.SQLITE_LOCK_NONE;
+  /** @type {boolean} */ lockBusy = false;
 
   constructor(path, flags) {
     this.path = path;
@@ -41,7 +44,6 @@ class PersistentFile {
 
   // The following properties are for main database files.
 
-  /** @type {boolean} */ isLockBusy = false;
   /** @type {boolean} */ isFileLocked = false;
   /** @type {boolean} */ isRequestInProgress = false;
   /** @type {function} */ handleLockReleaser = null;
@@ -318,7 +320,8 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       this.mapIdToFile.delete(fileId);
 
       if (file?.flags & VFS.SQLITE_OPEN_MAIN_DB) {
-        if (file.persistentFile?.handleLockReleaser) {
+        file.lock = VFS.SQLITE_LOCK_NONE;
+        if (file.persistentFile?.handleLockReleaser && !this.#otherMainOpen(file)) {
           this.#releaseAccessHandle(file);
         }
       } else if (file?.flags & VFS.SQLITE_OPEN_DELETEONCLOSE) {
@@ -450,8 +453,12 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    */
   jLock(fileId, lockType) {
     const file = this.mapIdToFile.get(fileId);
+    if (this.#lockConflict(file, lockType)) {
+      file.lockBusy = true;
+      return VFS.SQLITE_BUSY;
+    }
     if (file.persistentFile.isRequestInProgress) {
-      file.persistentFile.isLockBusy = true;
+      file.lockBusy = true;
       return VFS.SQLITE_BUSY;
     }
 
@@ -476,10 +483,11 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
 
       this.#requestAccessHandle(file);
       this.log?.('returning SQLITE_BUSY');
-      file.persistentFile.isLockBusy = true;
+      file.lockBusy = true;
       return VFS.SQLITE_BUSY;
     }
-    file.persistentFile.isLockBusy = false;
+    file.lock = lockType;
+    file.lockBusy = false;
     return VFS.SQLITE_OK;
   }
 
@@ -490,28 +498,30 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    */
   jUnlock(fileId, lockType) {
     const file = this.mapIdToFile.get(fileId);
-    if (lockType === VFS.SQLITE_LOCK_NONE) {
-      // Don't change any state if this unlock is because xLock returned
-      // SQLITE_BUSY.
-      if (!file.persistentFile.isLockBusy) {
-        file.persistentFile.isFileLocked = false;
-        if (file.persistentFile.isHandleRequested) {
-          // Another connection wants the access handle. Hand it over only
-          // once the current call has returned: SQLite can lock again within
-          // the same call (re-preparing a statement whose schema changed, or
-          // a function running statements of its own), and that lock would
-          // find the handle gone and return SQLITE_BUSY to a call that
-          // retry() has already tried twice. A task rather than a microtask:
-          // the JSPI build suspends at every VFS call, which runs microtasks
-          // in the middle of the call.
-          setTimeout(() => {
-            if (!file.persistentFile.isFileLocked &&
-                file.persistentFile.isHandleRequested) {
-              this.#releaseAccessHandle(file);
-              file.persistentFile.isHandleRequested = false;
-            }
-          });
-        }
+    if (file.lockBusy && lockType === VFS.SQLITE_LOCK_NONE &&
+        file.lock === VFS.SQLITE_LOCK_NONE) {
+      return VFS.SQLITE_OK;
+    }
+    file.lockBusy = false;
+    file.lock = lockType;
+    if (lockType === VFS.SQLITE_LOCK_NONE && !this.#anyLocked(file)) {
+      file.persistentFile.isFileLocked = false;
+      if (file.persistentFile.isHandleRequested) {
+        // Another connection wants the access handle. Hand it over only
+        // once the current call has returned: SQLite can lock again within
+        // the same call (re-preparing a statement whose schema changed, or
+        // a function running statements of its own), and that lock would
+        // find the handle gone and return SQLITE_BUSY to a call that
+        // retry() has already tried twice. A task rather than a microtask:
+        // the JSPI build suspends at every VFS call, which runs microtasks
+        // in the middle of the call.
+        setTimeout(() => {
+          if (!file.persistentFile.isFileLocked &&
+              file.persistentFile.isHandleRequested) {
+            this.#releaseAccessHandle(file);
+            file.persistentFile.isHandleRequested = false;
+          }
+        });
       }
     }
     return VFS.SQLITE_OK;
@@ -534,8 +544,8 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
           switch (key.toLowerCase()) {
             case 'journal_mode':
               if (value &&
-                  !['off', 'memory', 'delete', 'wal'].includes(value.toLowerCase())) {
-                throw new Error('journal_mode must be "off", "memory", "delete", or "wal"');
+                  !['off', 'memory', 'delete', 'truncate', 'persist', 'wal'].includes(value.toLowerCase())) {
+                throw new Error('journal_mode must be "off", "memory", "delete", "truncate", "persist", or "wal"');
               }
               break;
           }
@@ -587,8 +597,11 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       file.persistentFile.isRequestInProgress = true;
       this._module.retryOps.push((async () => {
         // Acquire the Web Lock.
-        file.persistentFile.handleLockReleaser = await this.#acquireLock(file.persistentFile);
         try {
+          file.persistentFile.handleLockReleaser = await this.#acquireLock(file.persistentFile);
+          if (!file.persistentFile.handleLockReleaser) {
+            return;
+          }
           // Get access handles for the database and releated files in parallel.
           this.log?.(`creating access handles for ${file.path}`)
           // Settle them all before reporting a failure: Promise.all rejects as
@@ -659,6 +672,11 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    * @param {File} file 
    */
   #releaseAccessHandle(file) {
+    const releaser = file.persistentFile.handleLockReleaser;
+    file.persistentFile.handleLockReleaser = null;
+    releaser?.();
+    this.log?.(`lock released for ${file.path}`)
+
     DB_RELATED_FILE_SUFFIXES.forEach(suffix => {
       const persistentFile = this.persistentFiles.get(file.path + suffix);
       if (persistentFile) {
@@ -667,10 +685,6 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       }
     });
     this.log?.(`access handles closed for ${file.path}`)
-
-    file.persistentFile.handleLockReleaser?.();
-    file.persistentFile.handleLockReleaser = null;
-    this.log?.(`lock released for ${file.path}`)
   }
 
   /**
@@ -688,14 +702,66 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       const notifyId = setInterval(notify, LOCK_NOTIFY_INTERVAL);
       setTimeout(notify);
 
+      let settled = false;
+      const finish = releaser => {
+        if (settled) {
+          releaser?.();
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(notifyId);
+        resolve(releaser);
+      };
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), LOCK_WAIT_MS);
+
       this.log?.(`lock requested: ${lockName}`)
-      navigator.locks.request(lockName, lock => {
+      navigator.locks.request(lockName, { signal: abort.signal }, lock => {
         // We have the lock. Stop asking other connections for it.
         this.log?.(`lock acquired: ${lockName}`, lock);
-        clearInterval(notifyId);
-        return new Promise(resolve);
-      });
+        return new Promise(release => finish(release));
+      }).catch(() => finish(null));
     });
+  }
+
+  #lockConflict(file, lockType) {
+    for (const other of this.mapIdToFile.values()) {
+      if (other === file || other.persistentFile !== file.persistentFile || !other.lock) {
+        continue;
+      }
+      if (lockType === VFS.SQLITE_LOCK_SHARED && other.lock >= VFS.SQLITE_LOCK_PENDING) {
+        return true;
+      }
+      if (lockType === VFS.SQLITE_LOCK_RESERVED && other.lock >= VFS.SQLITE_LOCK_RESERVED) {
+        return true;
+      }
+      if (lockType === VFS.SQLITE_LOCK_PENDING && other.lock >= VFS.SQLITE_LOCK_RESERVED) {
+        return true;
+      }
+      if (lockType === VFS.SQLITE_LOCK_EXCLUSIVE && other.lock !== VFS.SQLITE_LOCK_NONE) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #anyLocked(file) {
+    for (const other of this.mapIdToFile.values()) {
+      if (other.persistentFile === file.persistentFile && other.lock) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #otherMainOpen(file) {
+    for (const other of this.mapIdToFile.values()) {
+      if (other !== file && other.path === file.path && (other.flags & VFS.SQLITE_OPEN_MAIN_DB)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
