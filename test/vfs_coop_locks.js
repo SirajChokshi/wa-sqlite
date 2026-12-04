@@ -1,7 +1,8 @@
 import * as Comlink from 'comlink';
 import * as SQLite from '../src/sqlite-api.js';
 
-const BUSY_BOUND_MS = 5000;
+const BUSY_BOUND_MS = 1000;
+const OPEN_BOUND_MS = 5000;
 
 export function vfs_coop_locks({ build, config }) {
   describe('vfs_coop_locks', function() {
@@ -95,7 +96,7 @@ export function vfs_coop_locks({ build, config }) {
       }
       expect(opened).toBe(false);
       expect(code === SQLite.SQLITE_BUSY || code === SQLite.SQLITE_CANTOPEN || code == null).toBe(true);
-      expect(Date.now() - started).toBeLessThan(BUSY_BOUND_MS);
+      expect(Date.now() - started).toBeLessThan(OPEN_BOUND_MS);
       expect(await rows(holder.sqlite3, holder.db, 'SELECT x FROM t')).toEqual([[1]]);
     });
 

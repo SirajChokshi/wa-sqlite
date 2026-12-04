@@ -31,6 +31,7 @@ class File {
   /** @type {PersistentFile?} */ persistentFile;
   /** @type {number} */ lock = VFS.SQLITE_LOCK_NONE;
   /** @type {boolean} */ lockBusy = false;
+  /** @type {number} */ busyTimeout = 0;
 
   constructor(path, flags) {
     this.path = path;
@@ -481,7 +482,7 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
         file.persistentFile.handleRequestChannel.onmessage = null;
       };
 
-      this.#requestAccessHandle(file);
+      this.#requestAccessHandle(file, file.busyTimeout > 0 ? file.busyTimeout : LOCK_WAIT_MS);
       this.log?.('returning SQLITE_BUSY');
       file.lockBusy = true;
       return VFS.SQLITE_BUSY;
@@ -548,6 +549,12 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
                 throw new Error('journal_mode must be "off", "memory", "delete", "truncate", "persist", or "wal"');
               }
               break;
+            case 'busy_timeout':
+              if (value !== null) {
+                file.busyTimeout = Math.max(0, parseInt(value, 10) || 0);
+                return VFS.SQLITE_OK;
+              }
+              break;
           }
           break;
       }
@@ -591,14 +598,14 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
   /**
    * @param {File} file 
    */
-  #requestAccessHandle(file) {
+  #requestAccessHandle(file, waitMs = LOCK_WAIT_MS) {
     console.assert(!file.persistentFile.handleLockReleaser);
     if (!file.persistentFile.isRequestInProgress) {
       file.persistentFile.isRequestInProgress = true;
       this._module.retryOps.push((async () => {
         // Acquire the Web Lock.
         try {
-          file.persistentFile.handleLockReleaser = await this.#acquireLock(file.persistentFile);
+          file.persistentFile.handleLockReleaser = await this.#acquireLock(file.persistentFile, waitMs);
           if (!file.persistentFile.handleLockReleaser) {
             return;
           }
@@ -691,7 +698,7 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    * @param {PersistentFile} persistentFile 
    * @returns  {Promise<function>} lock releaser
    */
-  #acquireLock(persistentFile) {
+  #acquireLock(persistentFile, waitMs) {
     return new Promise(resolve => {
       // Tell other connections we want the access handle.
       const lockName = persistentFile.handleRequestChannel.name;
@@ -703,6 +710,7 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       setTimeout(notify);
 
       let settled = false;
+      let timer = null;
       const finish = releaser => {
         if (settled) {
           releaser?.();
@@ -713,11 +721,21 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
         clearInterval(notifyId);
         resolve(releaser);
       };
-      const abort = new AbortController();
-      const timer = setTimeout(() => abort.abort(), LOCK_WAIT_MS);
+      const options = {};
+      if (waitMs <= 0) {
+        options.ifAvailable = true;
+      } else {
+        const abort = new AbortController();
+        options.signal = abort.signal;
+        timer = setTimeout(() => abort.abort(), waitMs);
+      }
 
       this.log?.(`lock requested: ${lockName}`)
-      navigator.locks.request(lockName, { signal: abort.signal }, lock => {
+      navigator.locks.request(lockName, options, lock => {
+        if (!lock) {
+          finish(null);
+          return;
+        }
         // We have the lock. Stop asking other connections for it.
         this.log?.(`lock acquired: ${lockName}`, lock);
         return new Promise(release => finish(release));
