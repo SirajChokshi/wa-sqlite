@@ -29,6 +29,9 @@ class File {
 
   /** @type {PersistentFile?} */ persistentFile;
 
+  /** @type {number} */ lock = VFS.SQLITE_LOCK_NONE;
+  /** @type {boolean} */ lockBusy = false;
+
   constructor(path, flags) {
     this.path = path;
     this.flags = flags;
@@ -41,7 +44,6 @@ class PersistentFile {
 
   // The following properties are for main database files.
 
-  /** @type {boolean} */ isLockBusy = false;
   /** @type {boolean} */ isFileLocked = false;
   /** @type {boolean} */ isRequestInProgress = false;
   /** @type {function} */ handleLockReleaser = null;
@@ -318,7 +320,9 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       this.mapIdToFile.delete(fileId);
 
       if (file?.flags & VFS.SQLITE_OPEN_MAIN_DB) {
-        if (file.persistentFile?.handleLockReleaser) {
+        file.lock = VFS.SQLITE_LOCK_NONE;
+        // Another connection in this instance may still be using the handle.
+        if (file.persistentFile?.handleLockReleaser && !this.#otherMainOpen(file)) {
           this.#releaseAccessHandle(file);
         }
       } else if (file?.flags & VFS.SQLITE_OPEN_DELETEONCLOSE) {
@@ -450,8 +454,14 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    */
   jLock(fileId, lockType) {
     const file = this.mapIdToFile.get(fileId);
+    // Connections in this instance share the access handle, so the handle
+    // being held says nothing about which of them holds a SQLite lock.
+    if (this.#lockConflict(file, lockType)) {
+      file.lockBusy = true;
+      return VFS.SQLITE_BUSY;
+    }
     if (file.persistentFile.isRequestInProgress) {
-      file.persistentFile.isLockBusy = true;
+      file.lockBusy = true;
       return VFS.SQLITE_BUSY;
     }
 
@@ -476,10 +486,11 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
 
       this.#requestAccessHandle(file);
       this.log?.('returning SQLITE_BUSY');
-      file.persistentFile.isLockBusy = true;
+      file.lockBusy = true;
       return VFS.SQLITE_BUSY;
     }
-    file.persistentFile.isLockBusy = false;
+    file.lock = lockType;
+    file.lockBusy = false;
     return VFS.SQLITE_OK;
   }
 
@@ -490,28 +501,33 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    */
   jUnlock(fileId, lockType) {
     const file = this.mapIdToFile.get(fileId);
-    if (lockType === VFS.SQLITE_LOCK_NONE) {
-      // Don't change any state if this unlock is because xLock returned
-      // SQLITE_BUSY.
-      if (!file.persistentFile.isLockBusy) {
-        file.persistentFile.isFileLocked = false;
-        if (file.persistentFile.isHandleRequested) {
-          // Another connection wants the access handle. Hand it over only
-          // once the current call has returned: SQLite can lock again within
-          // the same call (re-preparing a statement whose schema changed, or
-          // a function running statements of its own), and that lock would
-          // find the handle gone and return SQLITE_BUSY to a call that
-          // retry() has already tried twice. A task rather than a microtask:
-          // the JSPI build suspends at every VFS call, which runs microtasks
-          // in the middle of the call.
-          setTimeout(() => {
-            if (!file.persistentFile.isFileLocked &&
-                file.persistentFile.isHandleRequested) {
-              this.#releaseAccessHandle(file);
-              file.persistentFile.isHandleRequested = false;
-            }
-          });
-        }
+    // Don't change any state if this unlock is because xLock returned
+    // SQLITE_BUSY.
+    if (file.lockBusy && lockType === VFS.SQLITE_LOCK_NONE &&
+        file.lock === VFS.SQLITE_LOCK_NONE) {
+      return VFS.SQLITE_OK;
+    }
+    file.lockBusy = false;
+    file.lock = lockType;
+    // The handle stays in use while any connection on the file holds a lock.
+    if (lockType === VFS.SQLITE_LOCK_NONE && !this.#anyLocked(file)) {
+      file.persistentFile.isFileLocked = false;
+      if (file.persistentFile.isHandleRequested) {
+        // Another connection wants the access handle. Hand it over only
+        // once the current call has returned: SQLite can lock again within
+        // the same call (re-preparing a statement whose schema changed, or
+        // a function running statements of its own), and that lock would
+        // find the handle gone and return SQLITE_BUSY to a call that
+        // retry() has already tried twice. A task rather than a microtask:
+        // the JSPI build suspends at every VFS call, which runs microtasks
+        // in the middle of the call.
+        setTimeout(() => {
+          if (!file.persistentFile.isFileLocked &&
+              file.persistentFile.isHandleRequested) {
+            this.#releaseAccessHandle(file);
+            file.persistentFile.isHandleRequested = false;
+          }
+        });
       }
     }
     return VFS.SQLITE_OK;
@@ -696,6 +712,45 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
         return new Promise(resolve);
       });
     });
+  }
+
+  #lockConflict(file, lockType) {
+    for (const other of this.mapIdToFile.values()) {
+      if (other === file || other.persistentFile !== file.persistentFile || !other.lock) {
+        continue;
+      }
+      if (lockType === VFS.SQLITE_LOCK_SHARED && other.lock >= VFS.SQLITE_LOCK_PENDING) {
+        return true;
+      }
+      if (lockType === VFS.SQLITE_LOCK_RESERVED && other.lock >= VFS.SQLITE_LOCK_RESERVED) {
+        return true;
+      }
+      if (lockType === VFS.SQLITE_LOCK_PENDING && other.lock >= VFS.SQLITE_LOCK_RESERVED) {
+        return true;
+      }
+      if (lockType === VFS.SQLITE_LOCK_EXCLUSIVE && other.lock !== VFS.SQLITE_LOCK_NONE) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #anyLocked(file) {
+    for (const other of this.mapIdToFile.values()) {
+      if (other.persistentFile === file.persistentFile && other.lock) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #otherMainOpen(file) {
+    for (const other of this.mapIdToFile.values()) {
+      if (other !== file && other.path === file.path && (other.flags & VFS.SQLITE_OPEN_MAIN_DB)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
